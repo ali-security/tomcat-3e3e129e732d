@@ -1084,6 +1084,42 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     }
 
 
+    /*
+     * Removes a stream that will not write anything else (e.g. because it has
+     * been reset) from the backlog. Without this, increments to the connection
+     * window continue to be allocated to the stream and are not available to
+     * other streams. Any allocation made to the stream that it has not used is
+     * made available to the remaining streams.
+     */
+    void removeFromBackLog(Stream stream) {
+        int unused = 0;
+        synchronized (stream.getConnectionAllocationLock()) {
+            synchronized (this) {
+                int[] value = backLogStreams.remove(stream);
+                if (value != null) {
+                    // Requested but not yet allocated
+                    backLogSize -= value[0];
+                    // Allocated but not yet used. This is still included in
+                    // the connection window.
+                    unused = value[1];
+                    if (unused > 0) {
+                        decrementWindowSize(unused);
+                    }
+                }
+            }
+        }
+        if (unused > 0) {
+            // Return the unused allocation so it is allocated to the streams
+            // remaining in the backlog
+            try {
+                incrementWindowSize(unused);
+            } catch (Http2Exception e) {
+                closeConnection(e);
+            }
+        }
+    }
+
+
     private int allocate(AbstractStream stream, int allocation) {
         if (log.isDebugEnabled()) {
             log.debug(sm.getString("upgradeHandler.allocate.debug", getConnectionId(),
@@ -1199,7 +1235,7 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     }
 
 
-    private void close() {
+    void close() {
         ConnectionState previous = connectionState.getAndSet(ConnectionState.CLOSED);
         if (previous == ConnectionState.CLOSED) {
             // Already closed
